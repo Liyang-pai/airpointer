@@ -3,6 +3,9 @@ set -euo pipefail
 cd -- "${0:A:h}"
 airpointer_build_mode="${AIRPOINTER_OPTIMIZATION:--O}"
 airpointer_signing_identity="${AIRPOINTER_SIGNING_IDENTITY:--}"
+# 统一编译目标与应用声明的最低 macOS 版本。
+airpointer_minimum_macos=14.0
+airpointer_swift_target="$(uname -m)-apple-macosx${airpointer_minimum_macos}"
 # 根据实际 SDK 启用新 API, 运行时版本检查仍由 Swift 代码负责.
 airpointer_sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
 airpointer_swift_flags=()
@@ -12,9 +15,16 @@ fi
 # Compile first, so a failed build leaves the last good app as it was.
 compiled="$(mktemp -d)"
 trap 'rm -rf "$compiled"' EXIT
-clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework CoreBluetooth -framework IOBluetooth -framework CoreMotion Sources/ClosedCaseMotion/CaseSustainedRenewal.m -o "$compiled/ClosedCaseMotion.bin"
-xcrun swiftc -swift-version 5 -O Sources/ClosedCaseRestore/ClosedCaseRestore.swift -o "$compiled/ClosedCaseRestore.bin" -framework Foundation -framework CoreBluetooth -framework IOBluetooth
-xcrun swiftc -swift-version 5 "$airpointer_build_mode" "${airpointer_swift_flags[@]}" Sources/AirPointer/**/*.swift -o "$compiled/AirPointer" -framework AppKit -framework JavaScriptCore -framework QuartzCore -framework ApplicationServices -framework Carbon -framework AVFoundation -framework CoreAudio -framework CoreBluetooth
+clang -mmacosx-version-min="$airpointer_minimum_macos" -fobjc-arc -Wall -Wextra -Werror \
+    -framework Foundation -framework CoreBluetooth -framework IOBluetooth -framework CoreMotion \
+    Sources/ClosedCaseMotion/CaseSustainedRenewal.m -o "$compiled/ClosedCaseMotion.bin"
+xcrun swiftc -target "$airpointer_swift_target" -swift-version 5 -O \
+    Sources/ClosedCaseRestore/ClosedCaseRestore.swift -o "$compiled/ClosedCaseRestore.bin" \
+    -framework Foundation -framework CoreBluetooth -framework IOBluetooth
+xcrun swiftc -target "$airpointer_swift_target" -swift-version 5 "$airpointer_build_mode" "${airpointer_swift_flags[@]}" \
+    Sources/AirPointer/**/*.swift -o "$compiled/AirPointer" \
+    -framework AppKit -framework JavaScriptCore -framework QuartzCore -framework ApplicationServices \
+    -framework Carbon -framework AVFoundation -framework CoreAudio -framework CoreBluetooth
 mkdir -p AirPointer.app/Contents/MacOS AirPointer.app/Contents/Resources
 cp Assets/CaseFront.png Assets/AppIcon.icns AirPointer.app/Contents/Resources/
 for frame in Assets/CaseLid/lid-*.png; do cp "$frame" "AirPointer.app/Contents/Resources/Case${frame:t:r:s/lid/Lid/}.png"; done
@@ -24,7 +34,7 @@ cp Assets/TapClick/LICENSE-cuelume.txt AirPointer.app/Contents/Resources/LICENSE
 cp Sources/AirPointer/Session/Orientation.js AirPointer.app/Contents/Resources/ClosedCaseOrientation.js
 mv -f "$compiled/ClosedCaseMotion.bin" "$compiled/ClosedCaseRestore.bin" AirPointer.app/Contents/Resources/
 # The app finds the paired AirPods itself; no address is built in.
-cat > AirPointer.app/Contents/Info.plist <<'PLIST'
+cat > AirPointer.app/Contents/Info.plist <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -35,7 +45,7 @@ cat > AirPointer.app/Contents/Info.plist <<'PLIST'
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.2</string>
 <key>CFBundleVersion</key><string>2</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSMinimumSystemVersion</key><string>${airpointer_minimum_macos}</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSBluetoothAlwaysUsageDescription</key><string>AirPointer connects to your paired AirPods to keep motion available with the case closed.</string>
 <key>NSMotionUsageDescription</key><string>AirPointer reads motion from your AirPods Pro 1 to move the pointer and detect taps.</string>
