@@ -588,6 +588,8 @@ private final class SettingsPage:NSObject {
         column.addFull(hmSettingRow("Your screen","Point at three dots so AirPointer knows where your screen is.",recalibrate))
         column.addHeader("Shortcut")
         column.addFull(hmSettingRow("Turn the pointer on or off",detail:shortcutControl.note,shortcutControl))
+        column.addHeader("Game Mode")
+        column.addFull(GamePointerSettingsView(frame:.zero))
         column.addFull(RemoteRule())
         let setup=RemoteButton("Run Setup Again…",style:.secondary,height:32,target:self,action:#selector(setup))
         column.addFull(hmSettingRow("Setup","Walk through connecting, permissions and calibration again.",setup))

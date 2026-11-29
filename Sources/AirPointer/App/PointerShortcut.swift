@@ -6,6 +6,7 @@ import Carbon
 struct PointerShortcut:Equatable {
     static let relevant:NSEvent.ModifierFlags=[.function,.control,.option,.shift,.command]
     static let fnControl=PointerShortcut(modifiers:[.function,.control])
+    static let gameMode=PointerShortcut(modifiers:[.function,.option])
     private static let storageKey="pointerShortcut"
     private(set) static var current=load(from:.standard)
     enum Recorded:Equatable{case shortcut(PointerShortcut),refused(String)}
@@ -34,6 +35,7 @@ struct PointerShortcut:Equatable {
         var modifiers=flags.intersection(relevant)
         guard let key else{
             guard modifiers.contains(.function),modifiers != .function else{return .refused("Use fn with another modifier key, or a key with ⌃ or ⌥.")}
+            guard modifiers != gameMode.modifiers else{return .refused("fn ⌥ switches game mode. Choose another shortcut.")}
             return .shortcut(PointerShortcut(modifiers:modifiers))
         }
         if special{modifiers.remove(.function)}

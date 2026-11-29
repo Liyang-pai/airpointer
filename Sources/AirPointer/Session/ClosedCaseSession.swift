@@ -202,15 +202,59 @@ final class ClosedCaseMotion {
         if lastException != nil{return nil}
         return value?.toBool()
     }
-    func feed(_ rows:[[Double]])->[String:Any]?{
+    func feed(_ rows:[[Double]], gamePoses:Bool=false)->[String:Any]?{
         context.setObject(rows,forKeyedSubscript:"rawRows" as NSString)
+        // 一次跨语言调用取回一批有效姿态，保留批内的时间顺序。
+        let collect = gamePoses
+            ? "const poses=[]; for(const row of rawRows) if(rawFusion.feed(row)) poses.push([row[2],row[3],...rawFusion.q]);"
+            : "for(const row of rawRows) rawFusion.feed(row);"
+        let gameResult = gamePoses ? ",gamePoses:poses,gripCenter:rawGrip.center,right:rawGrip.right,up:rawGrip.up" : ""
         return run("""
-        for(const row of rawRows)rawFusion.feed(row);
-        ({ready:rawFusion.ready,generation:rawFusion.generation,measured:rawFusion.measured,
+        (()=>{
+          \(collect)
+          return {ready:rawFusion.ready,generation:rawFusion.generation,measured:rawFusion.measured,
           gyro:rawFusion.last[12] || {},accel:rawFusion.last[11] || {},g:rawFusion.accel&&rawFusion.accel.vector,
-          point:rawGrip.point(rawFusion.q),twist:rawGrip.twist(rawFusion.q),q:rawFusion.q,edges:rawGrip.edges!==null})
+          point:rawGrip.point(rawFusion.q),twist:rawGrip.twist(rawFusion.q),q:rawFusion.q,edges:rawGrip.edges!==null\(gameResult)};
+        })()
         """)?.toDictionary() as? [String:Any]
     }
+}
+
+func runGamePointerBridgeChecks()throws {
+    let motion=try ClosedCaseMotion.make()
+    motion.loadCalibration(["bias":[0.0,0.0,0.0]])
+    motion.loadGrip(["right":[0.0,0.4,0.0],"up":[0.4,0.0,0.0],"gravity":[0.0,0.0,1.0]])
+    _=motion.run("rawGrip.center=[0.5,0.5,0.5,0.5]")
+    let rows=(0..<3).flatMap{ index -> [[Double]] in
+        let stamp=1_000_000+Double(index)*20_000
+        return [[Double(index*2),11,stamp,stamp*1e-6,0,0,100_000],
+                [Double(index*2+1),12,stamp,stamp*1e-6,0,1_000_000,0]]
+    }
+    guard let batch=motion.feed(rows,gamePoses:true),
+          let poses=batch["gamePoses"] as? [[Double]],poses.count==3,
+          poses.allSatisfy({$0.count==6}),poses.map({$0[0]})==[1_000_000,1_020_000,1_040_000],
+          poses[0][4] != poses[2][4],
+          batch["gripCenter"] as? [Double]==[0.5,0.5,0.5,0.5],
+          batch["right"] as? [Double]==[0,0.4,0],batch["up"] as? [Double]==[0.4,0,0] else{
+        throw LessonError.message("A game input batch must keep each fused pose and its calibrated grip reference.")
+    }
+    let anchor=CGPoint(x:231,y:414)
+    guard let event=GamePointerEvent.makeEvent(SIMD2(18,-7),at:anchor),
+          event.type == .mouseMoved,event.location==anchor,
+          event.getIntegerValueField(.mouseEventDeltaX)==18,event.getIntegerValueField(.mouseEventDeltaY) == -7,
+          event.getIntegerValueField(.eventSourceUserData)==GamePointerEvent.sourceTag else{
+        throw LessonError.message("Relative Quartz movement must keep its anchor and signed counts.")
+    }
+    for (right,downType,upType) in [(false,CGEventType.leftMouseDown,CGEventType.leftMouseUp),
+                                  (true,CGEventType.rightMouseDown,CGEventType.rightMouseUp)]{
+        guard let (down,up)=GamePointerEvent.makeClick(right:right,at:anchor),
+              down.type==downType,up.type==upType,
+              down.location==anchor,up.location==anchor,
+              down.getIntegerValueField(.mouseEventClickState)==1,up.getIntegerValueField(.mouseEventClickState)==1 else{
+            throw LessonError.message("A game tap must produce a matching press and release at the same anchor.")
+        }
+    }
+    print("PASS: ordered game pose batches, grip axes, relative Quartz movement and paired game clicks")
 }
 
 struct ClosedCaseSessionLaunch:Equatable{
@@ -585,13 +629,21 @@ final class ClosedCaseSession: NSObject {
     }
     var onFrame:((MotionFrame)->Void)?
     private(set) var aimPoint=CGPoint(x:0.5,y:0.5)
-    var screenIndex=0
+    var screenIndex=0{didSet{if screenIndex != oldValue{clearDesktopAnchor()}}}
     var captureFolder:URL?{capture?.deletingLastPathComponent()}
     private var afterEnd:[()->Void]=[]
     private var helper:Process?, bootstrap:Process?, log:FileHandle?, stream:FileHandle?
     private var capture:URL?, pending=Data(), timer:Timer?, motion:ClosedCaseMotion?
     private var connected=false, confirmed=false, ready=false, stopping=false, held=false
-    private var enabled=false{didSet{if enabled != oldValue{CursorSize.shared.pointingChanged(enabled)}}}
+    private var enabled=false{didSet{if enabled != oldValue && !gameMode{CursorSize.shared.pointingChanged(enabled)}}}
+    private(set) var gameMode=false
+    var gameTarget:(()->(window:GamePointerWindow,sensitivity:Double,countsPerDegree:Double)?)?
+    var pointerOutputAllowed:()->Bool={true}
+    private var gameMotion=GamePointerMotion()
+    private var gameOutputTimer:Timer?
+    private var gameAnchor:CGPoint?, gameWindow:GamePointerWindow?
+    private var lastGameHost=0.0, nextGameWindowCheck=0.0, gameInputBegan=0.0
+    private var desktopAnchor:CGPoint?, desktopOffset=CGPoint.zero, desktopNeedsAnchor=false
     private var generation=0, lastStatus=0.0, lastHost=0.0, pressedAt=0.0, loggedReady=false
     private var smooth=CGPoint(x:0.5,y:0.5), feedError:String?
     private var pointerFilter=ClosedCasePointerFilter()
@@ -664,10 +716,14 @@ final class ClosedCaseSession: NSObject {
         return true
     }
     private func finishCalibration(resume:Bool){
-        calibrated=true;hasPointed=false;smooth=CGPoint(x:0.5,y:0.5);pointerFilter=ClosedCasePointerFilter();setAim(smooth)
+        let autoStart=pointsWhenReady && (!gameMode || !hasPointed)
+        calibrated=true
+        if !gameMode{hasPointed=false}
+        smooth=CGPoint(x:0.5,y:0.5);pointerFilter=ClosedCasePointerFilter();setAim(smooth)
+        clearDesktopAnchor()
         step("pointing")
         readStatus()
-        if resume || pointsWhenReady{resumeAfterDrop=false;toggleCursor()}
+        if resume || autoStart{resumeAfterDrop=false;toggleCursor()}
     }
     private func centerHere(_ q:[Double]){
         guard let motion else{return}
@@ -681,13 +737,40 @@ final class ClosedCaseSession: NSObject {
     func recenter(){if calibrated && inputReady{let resume=enabled;setPose();if resume{toggleCursor()}}else{changed()}}
     func recalibrate(){pause();hasPointed=false;calibrated=false;motion?.resetGrip();changed()}
     // Every way the pointer stops comes through here, so a held drag is always let go.
-    func pause(_ reason:String="Paused"){releaseDrag();for event in twistScroll.reset(){noteScroll(event,at:0)};pauseReason=reason;enabled=false;resumeAfterDrop=false;slideGate.cancel();changed()}
+    func pause(_ reason:String="Paused"){
+        releaseDrag()
+        for event in twistScroll.reset(){noteScroll(event,at:0)}
+        gameOutputTimer?.invalidate();gameOutputTimer=nil
+        gameMotion.reset();gameAnchor=nil;gameWindow=nil;lastGameHost=0;nextGameWindowCheck=0;gameInputBegan=0
+        if desktopAnchor != nil{desktopAnchor=nil;desktopNeedsAnchor=true}
+        pauseReason=reason;enabled=false;resumeAfterDrop=false;slideGate.cancel();changed()
+    }
+    func selectGameMode(_ selected:Bool,startIfReady:Bool=false,rebind:Bool=false){
+        guard selected != gameMode || (selected && rebind) else{return}
+        let wasEnabled=enabled, returningToDesktop=gameMode && !selected
+        pause()
+        gameMode=selected
+        tapHold=nil;recentPoints=[];pointerFilter=ClosedCasePointerFilter()
+        clearDesktopAnchor()
+        desktopNeedsAnchor=returningToDesktop
+        if wasEnabled || (selected && startIfReady && stage == .ready){toggleCursor()}
+        changed()
+    }
+    func gameFocusChanged(){
+        if gameMode,enabled,let gameAnchor,gameWindow?.isFrontmost(containing:gameAnchor) != true{
+            pause("Game lost focus. Resume in its window.")
+        }
+    }
     func disconnect(then done:(()->Void)?=nil){
         if let done{if isActive{afterEnd.append(done)}else{done();return}}
         userEnded=true;stop()
     }
     func refreshDisplays(selecting index:Int) {
         screenIndex=index
+        clearDesktopAnchor()
+    }
+    private func clearDesktopAnchor(){
+        desktopAnchor=nil;desktopOffset = .zero;desktopNeedsAnchor=false
     }
     private func fail(_ message:String){pause();feedError=message;stop()}
     private func resetFusion() throws {
@@ -699,6 +782,7 @@ final class ClosedCaseSession: NSObject {
         }
         if let savedGrip=cachedGrip{motion?.loadGrip(savedGrip)}
         calibrated=false;generation=0;lastHost=0;pending=Data();smooth=CGPoint(x:0.5,y:0.5)
+        clearDesktopAnchor()
         headphoneTapInput=HeadphoneTapInput()
         pointerFilter=ClosedCasePointerFilter()
         setAim(smooth);feedError=nil;savedMeasure=0
@@ -852,10 +936,12 @@ final class ClosedCaseSession: NSObject {
         if stopping && stoppedAt>0 && now-stoppedAt>3{if !signalled{signalled=true;helper?.terminate()};return}
         if now-lastStatus>0.2{lastStatus=now;readStatus()}
         if !stopping && helper?.isRunning == true{readMotion()}
-        if enabled{perform(dragLock.tick(now:now))}
-        postScroll(now)
-        if enabled && closedCaseShouldPause(motionAge:now-lastHost){
-            pause("Lost the case’s motion. Pointing resumes when it’s back.");resumeAfterDrop=true
+        if !gameMode{
+            if enabled{perform(dragLock.tick(now:now))}
+            postScroll(now)
+            if enabled && closedCaseShouldPause(motionAge:now-lastHost){
+                pause("Lost the case’s motion. Pointing resumes when it’s back.");resumeAfterDrop=true
+            }
         }
         if resumeAfterDrop && !enabled && calibrated && connected && now-lastHost<0.25{resumeAfterDrop=false;toggleCursor()}
         if feedError != nil  &&  !stopping{stop()}
@@ -909,7 +995,9 @@ final class ClosedCaseSession: NSObject {
             }
             guard !rows.isEmpty else{return}
             defer{noteRead(from:readAt)}
-            let tapRows=usesHeadphoneMotion ? headphoneTapInput.feed(rows):rows
+            let detectedRows=usesHeadphoneMotion ? headphoneTapInput.feed(rows):rows
+            let tapRows=gameMode ? detectedRows.filter{$0[3]>gameInputBegan && readAt-$0[3]<0.25}:detectedRows
+            let desktopInput=enabled && !gameMode
             let tapEvents=tapLearner==nil && enabled && calibrated ? tapDetector.feed(tapRows):tapDetector.reset()
             let backEvents=tapLearner==nil && tapTest==nil && enabled && calibrated && backTapOn ? backTapDetector.feed(tapRows):backTapDetector.reset()
             backTapDetector.ignored=[]
@@ -922,7 +1010,7 @@ final class ClosedCaseSession: NSObject {
             for note in tapDetector.ignored{try? log?.write(contentsOf:Data("tap: \(note)\n".utf8));tapTest?(.rejected(note))}
             tapDetector.ignored=[]
             // A lone slideshow tap whose wait for a second one is over moves to the next slide.
-            if let key=slideGate.poll(at:ProcessInfo.processInfo.systemUptime),enabled{postSlide(key)}
+            if let key=slideGate.poll(at:ProcessInfo.processInfo.systemUptime),desktopInput{postSlide(key)}
             // Ahead of the orientation code, which can take tens of milliseconds now and then.
             // Releases first, then taps in the order they began; each detector lets go only of its own hold.
             func began(_ event:ClosedCaseTapDetector.Event)->Double{if case .tap(let since,_,_)=event{return since};return -.infinity}
@@ -935,6 +1023,10 @@ final class ClosedCaseSession: NSObject {
                         continue
                     }
                     lastAcceptedTap=(since,back)
+                    if gameMode{
+                        if postGameTap(back:back),clickSound{TapClickSound.shared.play()}
+                        continue
+                    }
                     let at=recentPoints.last{$0.t<since}?.point ?? smooth;tapHold=at;heldByBack=back
                     if enabled,tapTest==nil,!back,SlideShow.frontmostIsShowing(){
                         if let key=slideGate.tap(at:ProcessInfo.processInfo.systemUptime){postSlide(key)}
@@ -950,7 +1042,7 @@ final class ClosedCaseSession: NSObject {
                     }
                 }
             }
-            guard let result=motion.feed(rows),
+            guard let result=motion.feed(rows,gamePoses:gameMode && enabled),
                   let gyro=result["gyro"] as? [String:Any],let accel=result["accel"] as? [String:Any],
                   let host=gyro["host"] as? Double,let stamp=gyro["stamp"] as? Double,
                   let accelHost=accel["host"] as? Double else{return}
@@ -968,9 +1060,11 @@ final class ClosedCaseSession: NSObject {
                 }else{uprightSince=nil}
             }
             if nextGeneration != generation{
-                let resume=enabled || resumeAfterDrop
+                let resume = !gameMode && (enabled || resumeAfterDrop)
                 motion.resetGrip(keepingEdges:true)
-                generation=nextGeneration;calibrated=false;pause();resumeAfterDrop=resume
+                generation=nextGeneration;calibrated=false
+                pause(gameMode ? "Lost the case’s motion. Resume when it’s back." : "Paused")
+                resumeAfterDrop=resume
                 smooth=CGPoint(x:0.5,y:0.5);setAim(smooth)
                 pointerFilter=ClosedCasePointerFilter();recentPoints=[];tapHold=nil;settle=nil
             }
@@ -986,14 +1080,25 @@ final class ClosedCaseSession: NSObject {
                     if stamp-settle.stamp>=400000{self.settle=nil;centerHere(q)}
                 }else{settle=(stamp,q)}
             }
+            if gameMode{
+                if enabled{ingestGamePoses(result)}
+                return
+            }
             guard calibrated,let point=result["point"] as? [Double],point.count==2,point.allSatisfy(\.isFinite) else{return}
             let x=0.5+(point[0]-0.5)*speed,y=0.5+(point[1]-0.5)*speed
+            if let anchor=desktopAnchor,enabled{
+                desktopAnchor=nil
+                if let bounds=pointerBounds(),bounds.contains(anchor),bounds.width>2,bounds.height>2{
+                    desktopOffset=CGPoint(x:(anchor.x-bounds.minX-1)/(bounds.width-2)-x,
+                                          y:(anchor.y-bounds.minY-1)/(bounds.height-2)-y)
+                }
+            }
             if let twist=result["twist"] as? [Double],twist.count==4,twist.allSatisfy(\.isFinite){
                 let blocked = !enabled || !twistScrollOn || tapHold != nil || dragLock.dragging
                 for event in twistScroll.feed(t:stamp*1e-6,twist:twist[0],swing:SIMD3(twist[1],twist[2],twist[3]),blocked:blocked){noteScroll(event,at:stamp*1e-6)}
             }
             if let tapHold{smooth=tapHold}else if let scrollHold{smooth=scrollHold}else{
-                smooth=pointerFilter.feed(CGPoint(x:min(1,max(0,x)),y:min(1,max(0,y))),at:stamp*1e-6)
+                smooth=pointerFilter.feed(CGPoint(x:min(1,max(0,x+desktopOffset.x)),y:min(1,max(0,y+desktopOffset.y))),at:stamp*1e-6)
                 recentPoints.append((stamp*1e-6,smooth));while let first=recentPoints.first,stamp*1e-6-first.t>0.5{recentPoints.removeFirst()}
             }
             setAim(smooth);onPoint?(smooth)
@@ -1017,17 +1122,82 @@ final class ClosedCaseSession: NSObject {
         pause()
         _=motion.run("rawGrip.center=[...rawFusion.q]")
         if motion.lastException != nil{feedError=nil;return}
+        clearDesktopAnchor()
         smooth=CGPoint(x:0.5,y:0.5);pointerFilter=ClosedCasePointerFilter();setAim(smooth);readStatus()
         saveCalibration()
     }
     private func toggleCursor(){
         if enabled{pause();return}
+        guard pointerOutputAllowed() else{return}
         guard calibrated,connected,ProcessInfo.processInfo.systemUptime-lastHost<0.25 else{return}
         guard AXIsProcessTrusted() else{
             AccessibilityGuide.shared.open();return
         }
-        enabled=true;hasPointed=true;resumeAfterDrop=false;if clickSound{TapClickSound.shared.start()}
+        if gameMode{
+            guard let target=gameTarget?(),let anchor=GamePointerEvent.captureAnchor(),
+                  target.window.isFrontmost(containing:anchor) else{
+                hasPointed=true;pause("Click the game view, then resume with it in front.");return
+            }
+            gameMotion.reset();gameAnchor=anchor;gameWindow=target.window
+            _=tapDetector.reset();_=backTapDetector.reset();lastAcceptedTap=nil
+            gameInputBegan=ProcessInfo.processInfo.systemUptime
+            lastGameHost=gameInputBegan
+            nextGameWindowCheck=lastGameHost+0.1
+        }else if desktopNeedsAnchor{
+            guard let anchor=GamePointerEvent.captureAnchor(),let bounds=pointerBounds(),bounds.contains(anchor) else{
+                hasPointed=true;pause("Resume pointing with the cursor on the selected display.");return
+            }
+            desktopNeedsAnchor=false;desktopAnchor=anchor
+        }
+        enabled=true;hasPointed=true;resumeAfterDrop=false
+        if gameMode{
+            let timer=Timer(timeInterval:GamePointerMotion.sendInterval,repeats:true){[weak self] _ in
+                self?.sendGamePointer(at:ProcessInfo.processInfo.systemUptime)
+            }
+            RunLoop.main.add(timer,forMode:.common);gameOutputTimer=timer
+        }else if clickSound{TapClickSound.shared.start()}
         changed()
+    }
+    private func ingestGamePoses(_ result:[String:Any]){
+        guard let target=gameTarget?(),target.window==gameWindow,let poses=result["gamePoses"] as? [[Double]],
+              let center=result["gripCenter"] as? [Double],center.count==4,center.allSatisfy(\.isFinite),
+              let right=result["right"] as? [Double],right.count==3,
+              let up=result["up"] as? [Double],up.count==3 else{return}
+        let gripCenter=Pose(w:center[0],x:center[1],y:center[2],z:center[3])
+        let axes=(SIMD3(right[0],right[1],right[2]),SIMD3(up[0],up[1],up[2]))
+        let now=ProcessInfo.processInfo.systemUptime
+        for sample in poses where sample.count==6 && sample.allSatisfy(\.isFinite) && now-sample[1]<0.25{
+            guard sample[1]>lastGameHost else{continue}
+            let pose=Pose(w:sample[2],x:sample[3],y:sample[4],z:sample[5])
+            gameMotion.ingest(pose:pose,stamp:sample[0]*1e-6,gripCenter:gripCenter,right:axes.0,up:axes.1,sensitivity:target.sensitivity)
+            lastGameHost=sample[1]
+        }
+    }
+    private func sendGamePointer(at now:Double){
+        guard pointerOutputAllowed(),let target=gameTarget?(),target.window==gameWindow,let anchor=gameAnchor,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier==target.window.pid else{
+            pause("Game lost focus. Resume in its window.");return
+        }
+        guard now-lastGameHost<0.25 else{
+            pause("Lost the case’s motion. Resume when it’s back.");return
+        }
+        if target.sensitivity==0{gameMotion.reset()}
+        if gameMotion.hasSendableMotion(countsPerDegree:target.countsPerDegree) || now>=nextGameWindowCheck{
+            nextGameWindowCheck=now+0.1
+            guard target.window.isFrontmost(containing:anchor) else{pause("Game lost focus. Resume in its window.");return}
+        }
+        guard let counts=gameMotion.nextEvent(now:ProcessInfo.processInfo.systemUptime,speed:GamePointerMotion.maxSpeed,
+                                              countsPerDegree:target.countsPerDegree) else{return}
+        guard AXIsProcessTrusted(),GamePointerEvent.post(counts,at:anchor) else{
+            pause("Couldn’t send mouse movement. Check Accessibility and resume.");return
+        }
+        gameMotion.commit(counts,now:ProcessInfo.processInfo.systemUptime,countsPerDegree:target.countsPerDegree)
+    }
+    private func postGameTap(back:Bool)->Bool{
+        guard enabled,pointerOutputAllowed(),let target=gameTarget?(),target.window==gameWindow,
+              let anchor=gameAnchor,ProcessInfo.processInfo.systemUptime-lastGameHost<0.25,
+              AXIsProcessTrusted(),target.window.isFrontmost(containing:anchor) else{return false}
+        return GamePointerEvent.postClick(right:back,at:anchor)
     }
     private func pointerBounds()->CGRect?{
         guard AXIsProcessTrusted(),NSScreen.screens.indices.contains(screenIndex),

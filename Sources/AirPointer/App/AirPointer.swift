@@ -18,6 +18,8 @@ final class App: NSObject, NSApplicationDelegate {
     // Persisted pointer prefs. Settings UI and sessions read/write this value; no invisible AppKit controls.
     var pointerSettings=PointerSettingsState.loadPersisted()
     var closedCaseSession:ClosedCaseSession?
+    private var gameModeShortcut:NotchShortcut?
+    private(set) var gameModeSelected=false
     var tapTestWindow:TapTestWindow?
     var setupTaps=SetupTaps()
     // Set when the person backs out of closed-case calibration, so the dots don't reopen on the next tick.
@@ -48,10 +50,12 @@ final class App: NSObject, NSApplicationDelegate {
         AudioOutputGuard.shared.restoreAfterCrash()
         setupMenu()
         installNotch()
+        installGamePointer()
         let stateTimer=Timer(timeInterval:0.08,repeats:true){[weak self] _ in self?.checkState()}
         RunLoop.main.add(stateTimer,forMode:.common);timer=stateTimer
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(gameFocusChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         if needsSetup{showSetup()}
         else{showHome()}
     }
@@ -68,7 +72,41 @@ final class App: NSObject, NSApplicationDelegate {
         pause("Your displays changed. Resume when you’re ready."); refreshScreenList(); pointerSettings.persist()
         closedCaseSession?.refreshDisplays(selecting: pointerSettings.screen)
     }
-    @objc func willSleep() { pause(); calibrator.disconnected() }
+    @objc func willSleep() { GamePointerSettings.shared.cancelCalibration();pause();calibrator.disconnected() }
+
+    private func installGamePointer(){
+        let settings=GamePointerSettings.shared
+        settings.onSuspendPointer={ [weak self] in self?.pause("Game calibration is active.") }
+        settings.onNotice={ [weak self] title,detail in
+            self?.notch?.show(NotchContent(step:.point,title:title,detail:detail,progress:nil),for:3)
+        }
+        gameModeShortcut=NotchShortcut(minimumInterval:0.25){ [weak self] in self?.toggleGameMode() }
+        gameModeShortcut?.watched=PointerShortcut.gameMode.modifiers
+    }
+    private func toggleGameMode(){
+        let settings=GamePointerSettings.shared
+        guard !PointerShortcutKeys.shared.suspended,!settings.isCalibrating else{return}
+        let rebind=gameModeSelected && settings.isLinkingGame
+        if gameModeSelected && !rebind{
+            gameModeSelected=false
+        }else{
+            guard settings.bindForegroundGame() else{
+                let instruction=settings.status.isEmpty
+                    ? "Click inside the game window, then press fn ⌥." : settings.status
+                let confirming=settings.isAwaitingForegroundConfirmation
+                notch?.show(NotchContent(step:.point,title:confirming ? "Use this window?" : "Open your game",
+                                        detail:instruction,progress:nil),for:confirming ? 6 : max(3,Double(instruction.count)/18))
+                return
+            }
+            gameModeSelected=true
+        }
+        closedCaseSession?.selectGameMode(gameModeSelected,startIfReady:true,rebind:rebind)
+        let detail=gameModeSelected
+            ? "\(settings.profile.name) · \(PointerShortcut.current.label) pauses or resumes."
+            : "\(PointerShortcut.current.label) pauses or resumes."
+        notch?.show(NotchContent(step:.point,title:gameModeSelected ? "Game mode":"Pointer mode",detail:detail,progress:nil),for:2.5)
+    }
+    @objc private func gameFocusChanged(){closedCaseSession?.gameFocusChanged()}
 
     func setupMenu() {
         let main=NSMenu()
@@ -151,12 +189,19 @@ final class App: NSObject, NSApplicationDelegate {
         return false
     }
     func applicationWillTerminate(_ notification: Notification) {
+        GamePointerSettings.shared.cancelCalibration()
         closedCaseSession?.shutdown()
         CursorSize.shared.restore()
         timer?.invalidate()
         calibrator.disconnected()
         AudioOutputGuard.shared.stop()
     }
+}
+
+private func runGamePointerChecks()throws {
+    try runGamePointerMotionChecks()
+    try runGamePointerBridgeChecks()
+    try runGamePointerCalibrationChecks()
 }
 
 @main
@@ -173,6 +218,8 @@ if CommandLine.arguments.contains("--check-audio-output-policy") {
     do{try runHomeChecks()}catch{fputs("Home check failed: \(error.localizedDescription)\n",stderr);exit(1)}
 } else if CommandLine.arguments.contains("--check-pointer-settings") {
     do{try runPointerSettingsChecks()}catch{fputs("Pointer settings check failed: \(error.localizedDescription)\n",stderr);exit(1)}
+} else if CommandLine.arguments.contains("--check-game-pointer") {
+    do{try runGamePointerChecks()}catch{fputs("Game pointer check failed: \(error.localizedDescription)\n",stderr);exit(1)}
 } else if CommandLine.arguments.contains("--self-test") {
     runAudioOutputPolicyChecks()
     let bounds = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
@@ -187,6 +234,7 @@ if CommandLine.arguments.contains("--check-audio-output-policy") {
     do{try runTapTestChecks()}catch{fputs("Tap test check failed: \(error.localizedDescription)\n",stderr);exit(1)}
     do{try runDragLockChecks()}catch{fputs("Drag lock check failed: \(error.localizedDescription)\n",stderr);exit(1)}
     do{try runTwistScrollChecks()}catch{fputs("Twist-to-scroll check failed: \(error.localizedDescription)\n",stderr);exit(1)}
+    do{try runGamePointerChecks()}catch{fputs("Game pointer check failed: \(error.localizedDescription)\n",stderr);exit(1)}
     print("PASS: audio output policy, screen mapping, pose math, slideshow taps, pointer settings, session stages, closed-case tap detection, the tap test, drag lock and twist-to-scroll")
 } else {
     let app = NSApplication.shared

@@ -21,7 +21,9 @@ final class NotchShortcut {
     // The modifier keys to watch; nil while the shortcut uses a key, or is being recorded.
     var watched:NSEvent.ModifierFlags?=[.function,.control]{didSet{if let watched{chord=NotchChord(watched);_=chord.update(NSEvent.modifierFlags)}}}
     private let pressed:()->Void
-    init(pressed:@escaping()->Void) {
+    private let minimumInterval:Double
+    init(minimumInterval:Double=1,pressed:@escaping()->Void) {
+        self.minimumInterval=minimumInterval
         self.pressed=pressed
         // Keys already held at launch are not a press.
         _=chord.update(NSEvent.modifierFlags)
@@ -31,14 +33,13 @@ final class NotchShortcut {
         next.tolerance=0.005;RunLoop.main.add(next,forMode:.common);timer=next
     }
     deinit{timer?.invalidate();for monitor in monitors{NSEvent.removeMonitor(monitor)}}
-    // A second press within a second is a slip, not a cancel.
     private func sample() {
         guard watched != nil,chord.update(NSEvent.modifierFlags) else{return}
         press()
     }
     func press() {
         let now=ProcessInfo.processInfo.systemUptime
-        if now-lastPress>=1{lastPress=now;pressed()}
+        if now-lastPress>=minimumInterval{lastPress=now;pressed()}
     }
 }
 
@@ -289,6 +290,7 @@ extension App {
     // The shortcut connects from the notch when nothing is connected, cancels while connecting, and pauses or
     // resumes once the case is pointing.
     func notchPressed() {
+        guard !GamePointerSettings.shared.isCalibrating else{return}
         if let session=closedCaseSession,session.isActive {
             let fromWindow = !session.usesNotch
             switch session.stage {

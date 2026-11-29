@@ -10,6 +10,9 @@ extension App {
         if let old=closedCaseSession,old.isActive{old.disconnect{[weak self] in self?.startClosedPointerSession(launch)};return}
         pause();calibrator.disconnected()
         let session=ClosedCaseSession();closedCaseSession=session
+        session.gameTarget={GamePointerSettings.shared.target}
+        session.pointerOutputAllowed={!GamePointerSettings.shared.isCalibrating}
+        session.selectGameMode(gameModeSelected)
         session.usesNotch=launch.fromNotch;session.opensLidFirst=launch.afterLoss
         session.pointsWhenReady=launch.pointsWhenReady(setupVisible:setup?.window.isVisible == true);notch?.stage=nil
         applyPointerSettings(pointerSettings,to:session)
@@ -31,6 +34,10 @@ extension App {
         session.onEnded={ [weak self,weak session] reason in
             // The window is often out of sight while pointing, so the notch says what happened and pointing returns once the lid opens and closes.
             if session?.lostContact == true{
+                if session?.gameMode == true{
+                    self?.notch?.show(.ended("Game input paused. Reconnect your AirPods and resume when ready."),for:4)
+                    return
+                }
                 DispatchQueue.main.async{self?.startClosedPointerSession(ClosedCaseSessionLaunch(fromNotch:true,afterLoss:true))}
                 return
             }
@@ -85,6 +92,7 @@ extension App {
     }
     var homeInputsReady:Bool{closedCaseSession?.inputReady == true}
     func homeControlAction(){
+        guard !GamePointerSettings.shared.isCalibrating else{return}
         // Without Accessibility the button says Allow, even during a session, so it only ever opens the list.
         guard AXIsProcessTrusted() else{
             home?.setNotice(nil)

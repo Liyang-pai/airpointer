@@ -49,14 +49,15 @@ func runHomeChecks()throws {
     try require(chord.update([.function,.control]) && !chord.update([.function,.control]) && !chord.update([.function]),"fn ⌃ pressed more than once while held")
     try require(chord.update([.control,.function]) && !chord.update([]) && !chord.update([.function,.control,.command]) && !chord.update([]),"fn ⌃ with ⌘ still pressed")
     try require(!chord.update([.control]) && chord.update([.control,.function]),"Control, then fn, didn’t press")
-    // Another chord works the same way, and a shortcut can be any fn chord or a key with ⌃ or ⌥. Looser ones are refused.
-    var otherChord=NotchChord([.function,.option])
+    // The game-mode chord uses the same exact modifier matching.
+    var otherChord=NotchChord(PointerShortcut.gameMode.modifiers)
     try require(otherChord.update([.function,.option]) && !otherChord.update([.function,.option]) && !otherChord.update([]) && !otherChord.update([.function,.control]),"A changed chord pressed on the wrong keys")
     let optionP=PointerShortcut(modifiers:[.control,.option],key:35,keyName:"P")
     try require(PointerShortcut.fnControl.label=="fn ⌃" && PointerShortcut.fnControl.spoken=="fn Control" && optionP.label=="⌃⌥P" && optionP.spoken=="Control Option P","The shortcut is written wrong")
     try require(optionP.carbonModifiers==UInt32(controlKey|optionKey),"The shortcut registers the wrong modifiers")
     func accepted(_ result:PointerShortcut.Recorded)->PointerShortcut?{if case .shortcut(let value)=result{return value};return nil}
     try require(accepted(PointerShortcut.recorded([.function,.control]))==PointerShortcut.fnControl && accepted(PointerShortcut.recorded([.control,.option],key:35,name:"P"))==optionP,"A good shortcut was refused")
+    try require(accepted(PointerShortcut.recorded([.function,.option]))==nil,"Pause must not steal the game mode shortcut")
     let looseShortcuts:[(NSEvent.ModifierFlags,UInt16?)]=[(.function,nil),(.control,nil),([.control,.option],nil),([.function,.control],35),(.command,35),([],35),(.shift,35)]
     for (flags,key) in looseShortcuts {
         try require(accepted(PointerShortcut.recorded(flags,key:key,name:"P"))==nil,"A loose shortcut was allowed: \(flags) \(String(describing:key))")
@@ -98,6 +99,11 @@ func runHomeChecks()throws {
     try require(home.window.attachedSheet==nil,"Settings opened an overlay")
     let settingsWords=words()
     try require(settingsWords.lowercased().contains("pointer speed") && !settingsWords.contains("Yaw") && !settingsWords.contains("Pitch") && !settingsWords.contains("Reverse"),"Settings still expose sensor terminology")
+    let gameSlider=content().compactMap{$0 as? NSSlider}.first{$0.accessibilityLabel()=="Game sensitivity"}
+    try require(gameSlider?.minValue==0 && gameSlider?.maxValue==GamePointerMotion.maxSensitivity &&
+                settingsWords.contains("counts/°"),"Game sensitivity must expose displacement and the full gain range")
+    try require(!content().contains{$0.accessibilityLabel()=="Running game window"},
+                "Game mode must not ask the user to pick from a list of system windows")
     try require(!content().compactMap{$0 as? NSPopUpButton}.contains{$0.itemTitles.contains{$0.hasPrefix("Point left")}},"Settings still ask the user to choose axis directions")
     let slider=content().compactMap{$0 as? NSSlider}.first!
     slider.doubleValue=1.6;NSApp.sendAction(slider.action!,to:slider.target,from:slider)
